@@ -23,8 +23,8 @@ targets:
       - path: Hvrizxn/UI
       - path: Hvrizxn/TweakCore
       - path: Hvrizxn/Terminus
-    resources:
       - path: Hvrizxn/Resources/Terminus
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.hvrizxn.velvet

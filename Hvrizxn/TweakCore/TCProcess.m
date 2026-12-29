@@ -1,11 +1,12 @@
 #import "TCProcess.h"
 #import "TCKernel.h"
 
-// iPhone14,2 / 24A446 Terminus profile KPF-derived layout.
+// Terminus profile layouts for iPhone14,2 / 24A446 and iPhone18,1 / 24A446.
 enum { TCProcPIDTBSDINFO = 3 };
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 
 static const uint64_t kA15Allproc = 0xfffffff00ad74580ULL;
+static const uint64_t kH18Allproc = 0xfffffe000b79c840ULL;
 static const uint32_t kProcPidOffset = 0x60;
 static const uint32_t kProcNameOffset = 0x56d;
 static const uint32_t kProcTaskOffset = 0x768;
@@ -51,9 +52,12 @@ typedef struct {
 - (uint64_t)allprocAddress {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) return 0;
-    if (![kernel.profileIdentifier isEqualToString:@"iphone14,2-24A446"])
-        return 0;
-    return kA15Allproc + kernel.kernelSlide;
+    NSString *profile = kernel.profileIdentifier;
+    if ([profile isEqualToString:@"iphone14,2-24A446"])
+        return kA15Allproc + kernel.kernelSlide;
+    if ([profile isEqualToString:@"iphone18,1-24A446-kaslr"])
+        return kH18Allproc + kernel.kernelSlide;
+    return 0;
 }
 
 - (NSString *)nameAtProc:(uint64_t)proc {
@@ -78,7 +82,7 @@ typedef struct {
     TCKernel *kernel = TCKernel.shared;
     uint64_t head = self.allprocAddress;
     if (!kernel.ready || !head) return out;
-    uint64_t proc = kernel.read64OrZero(head);
+    uint64_t proc = [kernel read64OrZero:head];
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t pid = [kernel read32OrZero:proc + kProcPidOffset];
         if (pid > 1) {
@@ -90,7 +94,7 @@ typedef struct {
             info.uid = [self uidForPID:(pid_t)pid];
             if ([self isAllowedTarget:info]) [out addObject:info];
         }
-        uint64_t next = kernel.read64OrZero(proc + kProcNextOffset);
+        uint64_t next = [kernel read64OrZero:proc + kProcNextOffset];
         if (!next || next == proc) break;
         proc = next;
     }
@@ -101,7 +105,7 @@ typedef struct {
     TCKernel *kernel = TCKernel.shared;
     uint64_t head = self.allprocAddress;
     if (!kernel.ready || !head || pid <= 1) return nil;
-    uint64_t proc = kernel.read64OrZero(head);
+    uint64_t proc = [kernel read64OrZero:head];
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t found = [kernel read32OrZero:proc + kProcPidOffset];
         if ((pid_t)found == pid) {
@@ -113,7 +117,7 @@ typedef struct {
             info.uid = [self uidForPID:pid];
             return info;
         }
-        uint64_t next = kernel.read64OrZero(proc + kProcNextOffset);
+        uint64_t next = [kernel read64OrZero:proc + kProcNextOffset];
         if (!next || next == proc) break;
         proc = next;
     }
