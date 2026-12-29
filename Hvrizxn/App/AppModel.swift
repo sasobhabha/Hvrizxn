@@ -26,6 +26,8 @@ final class AppModel: ObservableObject {
     @Published var pendingDebURL: URL?
     @Published var statusText = "Ready"
     @Published var lastError: String?
+    @Published var respringError: String?
+    @Published var watcherLog = ""
     @Published var isLoadingRepos = false
     @Published var isInstalling = false
 
@@ -240,10 +242,15 @@ final class AppModel: ObservableObject {
 
     func install(_ pkg: TCDebPackage) {
         guard !isInstalling else { return }
+        if pkg.paid {
+            lastError = "This is a paid package. Buy it in Sileo or Zebra, then share the .deb file to Hvrizxn."
+            return
+        }
         isInstalling = true
         lastError = nil
         DispatchQueue.global(qos: .userInitiated).async {
             var localPath = pkg.localPath
+            var downloadMessage: String?
             if localPath == nil {
                 guard let base = URL(string: pkg.repoURL),
                       let remote = URL(string: pkg.filename, relativeTo: base)?.absoluteURL else {
@@ -255,24 +262,69 @@ final class AppModel: ObservableObject {
                 }
                 let semaphore = DispatchSemaphore(value: 0)
                 var downloaded: URL?
-                URLSession.shared.downloadTask(with: remote) { url, _, _ in
-                    if let url = url {
-                        let debs = URL(fileURLWithPath: TCVirtualFS.shared().rootPath)
-                            .appendingPathComponent("Debs")
-                        try? FileManager.default.createDirectory(at: debs,
-                            withIntermediateDirectories: true)
-                        let dest = debs.appendingPathComponent(
-                            (pkg.packageID + "_" + pkg.version + ".deb")
-                                .replacingOccurrences(of: "/", with: "_"))
-                        try? FileManager.default.removeItem(at: dest)
-                        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                            downloaded = dest
+                var request = URLRequest(url: remote)
+                request.timeoutInterval = 120
+                request.setValue("TweakCore/1.0", forHTTPHeaderField: "User-Agent")
+                URLSession.shared.downloadTask(with: request) { url, response, error in
+                    defer { semaphore.signal() }
+                    if let http = response as? HTTPURLResponse,
+                       !(200..<300).contains(http.statusCode) {
+                        if let url = url,
+                           let data = try? Data(contentsOf: url), data.count < 2048,
+                           let text = String(data: data, encoding: .utf8)?
+                               .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !text.isEmpty {
+                            downloadMessage = text
+                        } else {
+                            downloadMessage = "Download failed (HTTP \(http.statusCode))"
                         }
+                        return
                     }
-                    semaphore.signal()
+                    if let error = error {
+                        downloadMessage = error.localizedDescription
+                        return
+                    }
+                    guard let url = url else {
+                        downloadMessage = "Download failed"
+                        return
+                    }
+                    var head = Data()
+                    if let handle = try? FileHandle(forReadingFrom: url) {
+                        head = (try? handle.read(upToCount: 8)) ?? Data()
+                        try? handle.close()
+                    }
+                    guard head == Data("!<arch>\n".utf8) else {
+                        if let data = try? Data(contentsOf: url), data.count < 2048,
+                           let text = String(data: data, encoding: .utf8)?
+                               .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !text.isEmpty {
+                            downloadMessage = text
+                        } else {
+                            downloadMessage = "Server did not return a .deb file"
+                        }
+                        return
+                    }
+                    let debs = URL(fileURLWithPath: TCVirtualFS.shared().rootPath)
+                        .appendingPathComponent("Debs")
+                    try? FileManager.default.createDirectory(at: debs,
+                        withIntermediateDirectories: true)
+                    let dest = debs.appendingPathComponent(
+                        (pkg.packageID + "_" + pkg.version + ".deb")
+                            .replacingOccurrences(of: "/", with: "_"))
+                    try? FileManager.default.removeItem(at: dest)
+                    if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                        downloaded = dest
+                    }
                 }.resume()
-                _ = semaphore.wait(timeout: .now() + 60)
+                _ = semaphore.wait(timeout: .now() + 120)
                 localPath = downloaded?.path
+            }
+            if let message = downloadMessage {
+                DispatchQueue.main.async {
+                    self.isInstalling = false
+                    self.lastError = message
+                }
+                return
             }
             guard let path = localPath else {
                 DispatchQueue.main.async {
@@ -293,10 +345,14 @@ final class AppModel: ObservableObject {
                 ok = TCDeb.shared().tcInstall(path)
             }
             if !ok {
+                let simple = TCDeb.shared().lastSimpleError
+                let watcherError = response?.replacingOccurrences(of: "ERR ", with: "")
                 DispatchQueue.main.async {
                     self.isInstalling = false
                     self.lastError = installError?.localizedDescription
-                        ?? response ?? "Install failed"
+                        ?? (simple.isEmpty ? nil : simple)
+                        ?? watcherError
+                        ?? "Install failed"
                 }
                 return
             }
@@ -319,19 +375,49 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func refreshWatcherLog() {
+        DispatchQueue.global(qos: .utility).async {
+            let watcherText = TCWatcher.shared().tailLogs(200)
+            let springboardPath = URL(fileURLWithPath:
+                TCVirtualFS.shared().rootPath)
+                .appendingPathComponent("Logs/springboard.log").path
+            let springboardText: String
+            if let text = try? NSString(contentsOfFile: springboardPath,
+                                        encoding: String.Encoding.utf8.rawValue) {
+                springboardText = text as String
+            } else {
+                springboardText = ""
+            }
+            var combined = ""
+            if !springboardText.isEmpty {
+                combined = "== SpringBoard ==\n\(springboardText)\n"
+            }
+            combined += "== Watcher ==\n\(watcherText)"
+            DispatchQueue.main.async {
+                self.watcherLog = combined
+            }
+        }
+    }
+
     func respring() {
+        respringError = nil
         DispatchQueue.global(qos: .userInitiated).async {
-            var error: NSError?
             let watcher = TCWatcher.shared()
             var response: String? = nil
             if watcher.tcEnsureRunning() {
                 response = watcher.tcSend("RESPRING")
             }
-            if response?.hasPrefix("OK") != true {
-                _ = TCInjector.shared().tcRespring()
-            }
-            DispatchQueue.main.async {
-                self.appendLog("SpringBoard restart requested (KRW watcher stays alive)")
+            if response?.hasPrefix("OK") == true {
+                DispatchQueue.main.async {
+                    self.appendLog("Respring requested (KRW watcher stays alive)")
+                }
+            } else {
+                var message = response?.replacingOccurrences(of: "ERR ", with: "") ?? ""
+                if message.isEmpty { message = "TweakCore watcher is not running" }
+                DispatchQueue.main.async {
+                    self.respringError = message
+                    self.appendLog("Respring failed: \(message)")
+                }
             }
         }
     }

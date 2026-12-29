@@ -30,6 +30,7 @@ static pthread_once_t gTCWatcherLogOnce = PTHREAD_ONCE_INIT;
 static pthread_mutex_t gTCWatcherLogLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *gTCWatcherLogPath;
 static _Atomic BOOL gTCWatcherStarted = NO;
+static _Atomic BOOL gTCSpringBoardHookReady = NO;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -94,8 +95,12 @@ static int TCWatcherConnect(NSError **error) {
         addr.sin_family = AF_INET;
         addr.sin_port = htons(kTCWatcherPort);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            struct timeval tv = {.tv_sec = 120, .tv_usec = 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             return fd;
+        }
         close(fd);
         usleep(50000);
     }
@@ -167,7 +172,11 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
         NSError *hookError = nil;
-        if (![TCInjector.shared ensureSpringBoardHook:&hookError]) {
+        if ([TCInjector.shared ensureSpringBoardHook:&hookError]) {
+            atomic_store_explicit(&gTCSpringBoardHookReady, YES,
+                                  memory_order_release);
+            TCTweakCoreWatcherLog(@"SpringBoard hook installed");
+        } else {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
         }
@@ -183,9 +192,26 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             error:&error];
         if (!ok) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"install failed"];
-        TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
-        if (sb) [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
-            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
+        // Do not block the install response on injection. If the SpringBoard
+        // hook is not loaded yet, start it in the background so the UI never
+        // stays on the install spinner. The hook itself watches the tweak
+        // registry and loads new dylibs when it is already present.
+        if (!atomic_load_explicit(&gTCSpringBoardHookReady,
+                                  memory_order_acquire)) {
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *hookError = nil;
+                if ([TCInjector.shared ensureSpringBoardHook:&hookError]) {
+                    atomic_store_explicit(&gTCSpringBoardHookReady, YES,
+                                          memory_order_release);
+                    TCTweakCoreWatcherLog(@"SpringBoard hook installed after install");
+                } else {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"Tweak injection deferred: %@",
+                        hookError.localizedDescription ?: @"SpringBoard hook failed"]);
+                }
+            });
+        }
         return @"OK installed";
     }
     if ([trimmed hasPrefix:@"INSPECT "]) {
@@ -211,11 +237,45 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         return @"OK injected";
     }
     if ([trimmed isEqualToString:@"RESPRING"]) {
+        TCProcessInfo *before = [TCProcess.shared processNamed:@"SpringBoard"];
+        pid_t oldPid = before ? before.pid : 0;
         NSError *error = nil;
         if (![TCInjector.shared respringSpringBoard:&error])
             return [NSString stringWithFormat:@"ERR %@",
                 error.localizedDescription ?: @"respring failed"];
-        return @"OK respring";
+        atomic_store_explicit(&gTCSpringBoardHookReady, NO,
+                              memory_order_release);
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            TCProcessInfo *next = nil;
+            for (int attempt = 0; attempt < 120; ++attempt) {
+                usleep(150000);
+                next = [TCProcess.shared processNamed:@"SpringBoard"];
+                if (next && next.pid != oldPid) break;
+                next = nil;
+            }
+            if (!next) {
+                NSString *stale = [[TCVirtualFS.shared.rootPath
+                    stringByAppendingPathComponent:@"Runtime"]
+                    stringByAppendingPathComponent:@"respring.request"];
+                [NSFileManager.defaultManager removeItemAtPath:stale error:nil];
+                TCTweakCoreWatcherLog(@"Respring request was not handled; SpringBoard hook is not loaded");
+                return;
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"SpringBoard restarted pid=%d; reinjecting tweaks", next.pid]);
+            NSError *hookError = nil;
+            if ([TCInjector.shared ensureSpringBoardHook:&hookError]) {
+                atomic_store_explicit(&gTCSpringBoardHookReady, YES,
+                                      memory_order_release);
+                TCTweakCoreWatcherLog(@"SpringBoard hook reinstalled after respring");
+            } else {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"Post-respring injection failed: %@",
+                    hookError.localizedDescription ?: @"unknown"]);
+            }
+        });
+        return @"OK respring requested";
     }
     if ([trimmed isEqualToString:@"SHUTDOWN"]) return @"OK shutdown";
     return @"ERR unknown command";

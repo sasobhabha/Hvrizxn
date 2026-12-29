@@ -4,6 +4,7 @@
 #import <sys/stat.h>
 #import <sys/wait.h>
 #import <zlib.h>
+#import <compression.h>
 #import <string.h>
 #import <unistd.h>
 
@@ -49,6 +50,38 @@ NSData *TCGunzipData(NSData *data, NSError **error) {
     inflateEnd(&stream);
     if (status != Z_STREAM_END) {
         if (error) *error = TCDebError(32, @"gzip decompression failed");
+        return nil;
+    }
+    return out;
+}
+
+static NSData *TCDecompressLZMA(NSData *data, NSError **error) {
+    if (!data.length) return nil;
+    compression_stream stream = {0};
+    if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE,
+                                COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) {
+        if (error) *error = TCDebError(33, @"LZMA init failed");
+        return nil;
+    }
+    stream.src_ptr = data.bytes;
+    stream.src_size = data.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:data.length * 4];
+    uint8_t chunk[65536];
+    compression_status status = COMPRESSION_STATUS_OK;
+    NSUInteger steps = 0;
+    while (status == COMPRESSION_STATUS_OK && steps++ < 100000) {
+        stream.dst_ptr = chunk;
+        stream.dst_size = sizeof(chunk);
+        status = compression_stream_process(&stream,
+                                            COMPRESSION_STREAM_FINALIZE);
+        size_t produced = sizeof(chunk) - stream.dst_size;
+        if (produced) [out appendBytes:chunk length:produced];
+        if (status == COMPRESSION_STATUS_OK && produced == 0 &&
+            stream.src_size == 0) break;
+    }
+    compression_stream_destroy(&stream);
+    if (status != COMPRESSION_STATUS_END) {
+        if (error) *error = TCDebError(34, @"LZMA decompression failed");
         return nil;
     }
     return out;
@@ -119,6 +152,9 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
                 p.repoName = repoName ?: @"";
                 p.nativeTweakCore = [current[@"X-TweakCore-Native"] isEqualToString:@"true"] ||
                     [current[@"X-TweakCore-Native"] isEqualToString:@"yes"];
+                NSString *tag = current[@"Tag"] ?: @"";
+                p.paid = [tag containsString:@"cydia::commercial"] ||
+                    [tag containsString:@"cydia::paid"];
                 [packages addObject:p];
             }
             current = [NSMutableDictionary dictionary];
@@ -147,6 +183,9 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         p.repoName = repoName ?: @"";
         p.nativeTweakCore = [current[@"X-TweakCore-Native"] isEqualToString:@"true"] ||
             [current[@"X-TweakCore-Native"] isEqualToString:@"yes"];
+        NSString *tag = current[@"Tag"] ?: @"";
+        p.paid = [tag containsString:@"cydia::commercial"] ||
+            [tag containsString:@"cydia::paid"];
         [packages addObject:p];
     }
     return packages;
@@ -166,7 +205,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
 - (NSDictionary<NSString *, NSData *> *)arMembers:(NSData *)data error:(NSError **)error {
     const uint8_t *bytes = data.bytes;
     if (data.length < 8 || memcmp(bytes, "!<arch>\n", 8) != 0) {
-        if (error) *error = TCDebError(1, @"not an ar archive");
+        if (error) *error = TCDebError(1, @"not a .deb file (bad ar archive)");
         return nil;
     }
     NSMutableDictionary<NSString *, NSData *> *members = [NSMutableDictionary dictionary];
@@ -196,9 +235,15 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
     const uint8_t *b = member.bytes;
     if (member.length >= 2 && b[0] == 0x1f && b[1] == 0x8b)
         return TCGunzipData(member, error);
+    // XZ container.
+    if (member.length >= 6 && memcmp(b, "\xfd" "7zXZ\0", 6) == 0)
+        return TCDecompressLZMA(member, error);
     // Uncompressed tar has "ustar" at 257.
     if (member.length > 262 && memcmp(b + 257, "ustar", 5) == 0)
         return member;
+    // Legacy .lzma header (properties byte 0x5d).
+    if (member.length >= 13 && b[0] == 0x5d)
+        return TCDecompressLZMA(member, error);
     return nil;
 }
 
@@ -418,6 +463,9 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
     p.nativeTweakCore = [fields[@"X-TweakCore-Native"] isEqualToString:@"true"] ||
         [fields[@"X-TweakCore-Native"] isEqualToString:@"yes"] ||
         [fields[@"Architecture"] isEqualToString:@"tweakcore-arm64"];
+    NSString *tag = fields[@"Tag"] ?: @"";
+    p.paid = [tag containsString:@"cydia::commercial"] ||
+        [tag containsString:@"cydia::paid"];
     return p;
 }
 

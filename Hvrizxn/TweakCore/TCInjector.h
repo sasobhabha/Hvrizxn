@@ -11,11 +11,16 @@ NS_ASSUME_NONNULL_BEGIN
                    intoPID:(pid_t)pid
                  logBlock:(void (^ _Nullable)(NSString *line))logBlock
                     error:(NSError **)error;
+- (BOOL)injectDylibsAtPaths:(NSArray<NSString *> *)paths
+                    intoPID:(pid_t)pid
+                   logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                      error:(NSError **)error;
 - (BOOL)injectRegisteredTweaksIntoPID:(pid_t)pid
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error;
 - (BOOL)ensureSpringBoardHook:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
+- (BOOL)requestRespring:(NSError **)error;
 - (BOOL)tcRespring;
 @end
 

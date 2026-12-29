@@ -80,6 +80,16 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                    intoPID:(pid_t)pid
                  logBlock:(void (^ _Nullable)(NSString *line))logBlock
                     error:(NSError **)error {
+    if (!path.length)
+        return NO;
+    return [self injectDylibsAtPaths:@[path] intoPID:pid
+                              logBlock:logBlock error:error];
+}
+
+- (BOOL)injectDylibsAtPaths:(NSArray<NSString *> *)paths
+                    intoPID:(pid_t)pid
+                   logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                      error:(NSError **)error {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) {
         if (error) *error = TCInjectError(1, @"KRW is not ready");
@@ -90,9 +100,18 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = TCInjectError(2, @"target is not an allowed mobile process");
         return NO;
     }
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-        if (error) *error = TCInjectError(3, [NSString stringWithFormat:
-            @"dylib not found: %@", path]);
+    NSMutableArray<NSString *> *existing = [NSMutableArray array];
+    for (NSString *path in paths) {
+        if (![path isKindOfClass:NSString.class] || !path.length) continue;
+        if ([existing containsObject:path]) continue;
+        if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+            [existing addObject:path];
+        } else if (logBlock) {
+            logBlock([NSString stringWithFormat:@"Dylib missing: %@", path]);
+        }
+    }
+    if (!existing.count) {
+        if (error) *error = TCInjectError(3, @"dylib not found");
         return NO;
     }
     TCSetDuoInjectionTarget(pid, proc.name.UTF8String);
@@ -106,8 +125,9 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         return NO;
     }
 
-    // The worker server is one-shot by design; give each injection its own
-    // authenticated foreground worker thread.
+    // Inject the whole batch through one authenticated target session. The
+    // Duo session rotates the target threads_ro, so reopening it for every
+    // dylib both wastes time and makes later tweaks fail on the same boot.
     RCDuoWorkerIOPrepareLocalToken();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         RCDuoWorkerIOServer();
@@ -126,8 +146,6 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         return NO;
     }
     __block BOOL started = NO;
-    // Keep the Duo session on a dedicated thread so its exception loop can
-    // stay decoupled from the caller and be stopped cleanly afterwards.
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSError *startError = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -143,21 +161,38 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         return NO;
     }
 
-    BOOL ok = NO;
-    size_t length = strlen(path.UTF8String) + 1;
-    uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
-    uint64_t remoteString = 0;
-    if (krw_duo_general_call_name("malloc", mallocArgs, &remoteString,
-                                  &operationError) && remoteString) {
-        if (krw_duo_general_write(remoteString, path.UTF8String, length,
-                                  &operationError)) {
-            uint64_t dlArgs[8] = {remoteString, 2 /* RTLD_NOW */, 0, 0, 0, 0, 0, 0};
-            uint64_t handle = 0;
-            ok = krw_duo_general_call_name("dlopen", dlArgs, &handle,
-                                           &operationError) && handle != 0;
-            if (!ok && !operationError)
-                operationError = TCInjectError(6,
-                    @"target dlopen returned NULL (missing/invalid dylib)");
+    BOOL any = NO;
+    NSError *lastFailure = nil;
+    for (NSString *path in existing) {
+        NSError *callError = nil;
+        BOOL ok = NO;
+        size_t length = strlen(path.UTF8String) + 1;
+        uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
+        uint64_t remoteString = 0;
+        if (krw_duo_general_call_name("malloc", mallocArgs, &remoteString,
+                                      &callError) && remoteString) {
+            if (krw_duo_general_write(remoteString, path.UTF8String, length,
+                                      &callError)) {
+                uint64_t dlArgs[8] = {remoteString, 2 /* RTLD_NOW */, 0, 0, 0, 0, 0, 0};
+                uint64_t handle = 0;
+                ok = krw_duo_general_call_name("dlopen", dlArgs, &handle,
+                                               &callError) && handle != 0;
+                if (!ok && !callError)
+                    callError = TCInjectError(6,
+                        @"target dlopen returned NULL (missing/invalid dylib)");
+            }
+        }
+        if (!ok && !callError)
+            callError = TCInjectError(7, @"injection failed");
+        if (ok) {
+            any = YES;
+            if (logBlock) logBlock([NSString stringWithFormat:
+                @"Injected %@ into %@ (%d)", path.lastPathComponent, proc.name, pid]);
+        } else {
+            lastFailure = callError;
+            if (logBlock) logBlock([NSString stringWithFormat:
+                @"Injection failed for %@: %@", path.lastPathComponent,
+                callError.localizedDescription ?: @"unknown"]);
         }
     }
 
@@ -167,12 +202,10 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         RCDuoWorkerIOQuiesce(&io, NULL);
         RCDuoWorkerIOClose(&io);
     }
-    if (!ok) {
-        if (error) *error = operationError ?: TCInjectError(7, @"injection failed");
+    if (!any) {
+        if (error) *error = lastFailure ?: TCInjectError(7, @"injection failed");
         return NO;
     }
-    if (logBlock) logBlock([NSString stringWithFormat:@"Injected %@ into %@ (%d)",
-        path.lastPathComponent, proc.name, pid]);
     return YES;
 }
 
@@ -184,23 +217,32 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = TCInjectError(10, @"target is not an allowed mobile process");
         return NO;
     }
-    BOOL any = NO;
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSString *pathShim = [self shimPathNamed:@"TweakCorePathShim.dylib"];
     if ([NSFileManager.defaultManager fileExistsAtPath:pathShim]) {
-        [self injectDylibAtPath:pathShim intoPID:pid logBlock:logBlock error:nil];
+        [paths addObject:pathShim];
     }
     NSString *compat = [self shimPathNamed:@"TweakCoreCompat.dylib"];
     if ([NSFileManager.defaultManager fileExistsAtPath:compat]) {
-        [self injectDylibAtPath:compat intoPID:pid logBlock:logBlock error:nil];
+        [paths addObject:compat];
+    }
+    if ([proc.name isEqualToString:@"SpringBoard"]) {
+        NSString *hook = [self shimPathNamed:@"TweakCoreHook.dylib"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:hook]) {
+            [paths addObject:hook];
+        }
     }
     for (NSDictionary *entry in [TCDeb.shared registeredTweaks]) {
         if (![entry[@"enabled"] boolValue]) continue;
         if (![self filter:entry[@"filter"] allowsProcess:proc]) continue;
         NSString *dylib = entry[@"path"];
         if (![dylib isKindOfClass:NSString.class] || !dylib.length) continue;
-        if ([self injectDylibAtPath:dylib intoPID:pid logBlock:logBlock error:nil])
-            any = YES;
+        if ([NSFileManager.defaultManager fileExistsAtPath:dylib]) {
+            [paths addObject:dylib];
+        }
     }
+    BOOL any = [self injectDylibsAtPaths:paths intoPID:pid
+                                logBlock:logBlock error:error];
     if (!any && logBlock)
         logBlock([NSString stringWithFormat:@"No matching tweaks for %@", proc.name]);
     return any;
@@ -224,18 +266,27 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     return [self respringSpringBoard:nil];
 }
 
+- (BOOL)requestRespring:(NSError **)error {
+    NSString *runtime = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Runtime"];
+    [NSFileManager.defaultManager createDirectoryAtPath:runtime
+                                withIntermediateDirectories:YES
+                                                 attributes:nil error:nil];
+    NSString *request = [runtime
+        stringByAppendingPathComponent:@"respring.request"];
+    BOOL ok = [@"1" writeToFile:request atomically:YES
+                       encoding:NSUTF8StringEncoding error:error];
+    if (!ok && error && !*error) {
+        *error = TCInjectError(32, @"could not write respring request");
+    }
+    return ok;
+}
+
 - (BOOL)respringSpringBoard:(NSError **)error {
-    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
-    if (!sb) {
-        if (error) *error = TCInjectError(30, @"SpringBoard is not running");
-        return NO;
-    }
-    if (kill(sb.pid, SIGKILL) != 0) {
-        if (error) *error = TCInjectError(31, [NSString stringWithFormat:
-            @"could not restart SpringBoard: %s", strerror(errno)]);
-        return NO;
-    }
-    return YES;
+    // The app sandbox cannot signal SpringBoard directly. TweakCoreHook runs
+    // inside SpringBoard and watches this file; it restarts SpringBoard from
+    // inside the process.
+    return [self requestRespring:error];
 }
 
 @end

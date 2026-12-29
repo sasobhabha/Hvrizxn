@@ -3,7 +3,13 @@ import SwiftUI
 struct DebDetailView: View {
     @EnvironmentObject var model: AppModel
     let package: TCDebPackage
-    @State private var installed = false
+
+    private var installed: Bool {
+        model.installed.contains {
+            $0.packageID == package.packageID &&
+            $0.version == package.version
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -38,6 +44,13 @@ struct DebDetailView: View {
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 8).padding(.vertical, 3)
                                     .background(Color.purple.opacity(0.22))
+                                    .clipShape(Capsule())
+                            }
+                            if package.paid {
+                                Text("Paid · use Sileo or Zebra")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.25))
                                     .clipShape(Capsule())
                             }
                         }
@@ -77,6 +90,13 @@ struct DebDetailView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
+                    } else if package.paid {
+                        Text("Paid packages cannot be downloaded here. Buy it in Sileo or Zebra, then share the .deb file to Hvrizxn.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
                     } else if installed {
                         VStack(spacing: 10) {
                             Label("Installed", systemImage: "checkmark.circle.fill")
@@ -94,7 +114,6 @@ struct DebDetailView: View {
                     } else {
                         Button {
                             model.install(package)
-                            installed = true
                         } label: {
                             Label("Install Package", systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
@@ -118,12 +137,6 @@ struct DebDetailView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { model.selectedPackage = nil }
-                }
-            }
-            .onAppear {
-                installed = model.installed.contains {
-                    $0.packageID == package.packageID &&
-                    $0.version == package.version
                 }
             }
         }

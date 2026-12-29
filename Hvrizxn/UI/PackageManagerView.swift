@@ -134,8 +134,34 @@ struct PackageManagerView: View {
             }
             .tabItem { Label("Installed", systemImage: "checkmark.circle.fill") }
             .tag(2)
+
+            NavigationStack {
+                ScrollView {
+                    Text(model.watcherLog.isEmpty ? "No logs yet." : model.watcherLog)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .textSelection(.enabled)
+                }
+                .navigationTitle("Logs")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Refresh") { model.refreshWatcherLog() }
+                    }
+                }
+                .onAppear { model.refreshWatcherLog() }
+            }
+            .tabItem { Label("Logs", systemImage: "doc.text.fill") }
+            .tag(3)
         }
         .tint(Color(red: 0.53, green: 0.36, blue: 1.0))
+        .alert("Respring Failed", isPresented: Binding(
+            get: { model.respringError != nil },
+            set: { if !$0 { model.respringError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.respringError ?? "")
+        }
         .sheet(item: $model.selectedPackage) { pkg in
             DebDetailView(package: pkg)
                 .environmentObject(model)
@@ -166,6 +192,13 @@ struct PackageRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(pkg.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    if pkg.paid {
+                        Text("Paid")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.25))
+                            .clipShape(Capsule())
+                    }
                     Spacer()
                     Text(pkg.version).font(.caption2.monospaced()).foregroundStyle(.secondary)
                 }

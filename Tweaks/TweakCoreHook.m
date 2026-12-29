@@ -1,15 +1,46 @@
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <limits.h>
+#import <signal.h>
 #import <spawn.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <time.h>
 #import <unistd.h>
 
 extern char **environ;
 
 static char gHookRoot[PATH_MAX];
+static NSMutableSet<NSString *> *gLoadedHookPaths;
+static NSDate *gLastHookConfigDate;
+static NSString *TCHookRoot(void);
+
+static void TCHookLog(NSString *message) {
+    if (!message.length) return;
+    NSString *line = [NSString stringWithFormat:@"[%ld] %@\n",
+        (long)time(NULL), message];
+    NSString *logPath = [TCHookRoot() stringByAppendingPathComponent:
+        @"Logs/springboard.log"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:[logPath stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES attributes:nil error:nil];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!handle) {
+        [fm createFileAtPath:logPath contents:nil attributes:nil];
+        handle = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    }
+    if (handle) {
+        @try {
+            [handle seekToEndOfFile];
+            [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        } @catch (__unused NSException *exception) {
+        }
+        [handle closeFile];
+    }
+    NSLog(@"[TweakCoreHook] %@", message);
+}
 
 static void TCHookRootInit(void) {
     if (gHookRoot[0]) return;
@@ -95,6 +126,86 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
     return [list componentsJoinedByString:@":"];
 }
 
+static BOOL TCHookFilterAllows(NSDictionary *filter, NSString *processName,
+                               NSString *bundleID) {
+    if (![filter isKindOfClass:NSDictionary.class] || filter.count == 0)
+        return YES;
+    NSArray *execs = filter[@"Executables"];
+    if ([execs isKindOfClass:NSArray.class] && processName &&
+        [execs containsObject:processName]) return YES;
+    NSArray *bundles = filter[@"Bundles"];
+    if ([bundles isKindOfClass:NSArray.class] && bundleID &&
+        [bundles containsObject:bundleID]) return YES;
+    return NO;
+}
+
+static void TCHookLoadNewTweaks(NSString *executable) {
+    if (!gLoadedHookPaths) gLoadedHookPaths = [NSMutableSet set];
+    NSString *root = TCHookRoot();
+    NSString *processName = executable.lastPathComponent ?: @"";
+    NSString *bundleID = TCBundleIDForExecutable(executable);
+    NSArray *registry = [NSArray arrayWithContentsOfFile:
+        [root stringByAppendingPathComponent:@"Config/tweaks.plist"]];
+    if (![registry isKindOfClass:NSArray.class]) return;
+    @synchronized (gLoadedHookPaths) {
+        for (NSDictionary *entry in registry) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            if (![entry[@"enabled"] boolValue]) continue;
+            if (!TCHookFilterAllows(entry[@"filter"], processName, bundleID))
+                continue;
+            NSString *dylib = entry[@"path"];
+            if (![dylib isKindOfClass:NSString.class] || !dylib.length) continue;
+            if ([gLoadedHookPaths containsObject:dylib]) continue;
+            if (![NSFileManager.defaultManager fileExistsAtPath:dylib]) continue;
+            void *handle = dlopen(dylib.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+            [gLoadedHookPaths addObject:dylib];
+            if (handle) {
+                TCHookLog([NSString stringWithFormat:@"Loaded %@",
+                    dylib.lastPathComponent]);
+            } else {
+                const char *reason = dlerror();
+                TCHookLog([NSString stringWithFormat:@"Failed %@: %s",
+                    dylib.lastPathComponent, reason ?: "unknown error"]);
+            }
+        }
+    }
+}
+
+static void TCHookStartSpringBoardMonitor(void) {
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t timer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    uint64_t interval = 800ull * NSEC_PER_MSEC;
+    dispatch_source_set_timer(timer,
+        dispatch_time(DISPATCH_TIME_NOW, interval), interval,
+        200ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        NSString *root = TCHookRoot();
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *request = [root stringByAppendingPathComponent:
+            @"Runtime/respring.request"];
+        if ([fm fileExistsAtPath:request]) {
+            [fm removeItemAtPath:request error:nil];
+            TCHookLog(@"Respring request received");
+            kill(getpid(), SIGKILL);
+            return;
+        }
+        NSString *configPath = [root stringByAppendingPathComponent:
+            @"Config/tweaks.plist"];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:configPath error:nil];
+        NSDate *modified = attrs[NSFileModificationDate];
+        if (!modified || (gLastHookConfigDate &&
+            [modified isEqualToDate:gLastHookConfigDate])) return;
+        gLastHookConfigDate = modified;
+        NSString *executable = [NSProcessInfo.processInfo.arguments firstObject]
+            ?: @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TCHookLoadNewTweaks(executable);
+        });
+    });
+    dispatch_resume(timer);
+}
+
 static int tc_posix_spawn(pid_t *pid, const char *path,
                           const posix_spawn_file_actions_t *actions,
                           const posix_spawnattr_t *attr,
@@ -145,13 +256,24 @@ __attribute__((used)) static struct {
 
 __attribute__((constructor)) static void TCHookInit(void) {
     TCHookRootInit();
+    if (!gLoadedHookPaths) gLoadedHookPaths = [NSMutableSet set];
     NSString *executable = [NSProcessInfo.processInfo.arguments firstObject]
         ?: @"";
     if (!TCIsMobileSpawnTarget(executable)) return;
     NSString *inject = TCInjectionListForExecutable(executable);
-    if (!inject.length) return;
-    for (NSString *dylib in [inject componentsSeparatedByString:@":"]) {
-        if ([dylib isEqualToString:executable]) continue;
-        dlopen(dylib.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+    if (inject.length) {
+        for (NSString *dylib in [inject componentsSeparatedByString:@":"]) {
+            if ([dylib isEqualToString:executable]) continue;
+            void *handle = dlopen(dylib.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+            [gLoadedHookPaths addObject:dylib];
+            if (!handle) {
+                const char *reason = dlerror();
+                TCHookLog([NSString stringWithFormat:@"Failed %@: %s",
+                    dylib.lastPathComponent, reason ?: "unknown error"]);
+            }
+        }
+    }
+    if ([executable.lastPathComponent isEqualToString:@"SpringBoard"]) {
+        TCHookStartSpringBoardMonitor();
     }
 }
